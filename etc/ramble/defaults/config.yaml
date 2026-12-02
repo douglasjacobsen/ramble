@@ -29,6 +29,7 @@ config:
   include_workspace_comments: true
   resolve_variables_in_subprocesses: false
   stage_method: cp
+  materialize: eager
   spack:
     install:
       flags: --fresh

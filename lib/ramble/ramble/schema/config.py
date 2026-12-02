@@ -227,6 +227,12 @@ config_props["stage_method"] = {
     "default": "cp",
 }
 
+config_props["materialize"] = {
+    "type": "string",
+    "enum": ["auto", "eager", "lazy", "ephemeral"],
+    "default": "eager",
+}
+
 
 #: Full schema with metadata
 schema = {

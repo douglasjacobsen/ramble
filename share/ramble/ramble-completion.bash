@@ -305,7 +305,7 @@ _ramble() {
     then
         RAMBLE_COMPREPLY="-h --help -H --all-help --color -c --config -C --config-scope -d --debug --disable-passthrough -N --disable-logger -A --aggregate-warnings -S --suppress-warnings -P --disable-progress-bar --timestamp --pdb -w --workspace -D --workspace-dir -W --no-workspace --use-workspace-repo --resolve-variables-in-subprocesses -k --insecure -l --enable-locks -L --disable-locks -m --mock --overwrite-inventories --mock-applications --mock-modifiers --mock-package-managers --mock-workflow-managers --mock-systems --mock-platforms --mock-base-classes --mock-base-applications --mock-base-modifiers --mock-base-package-managers --mock-base-workflow-managers --mock-base-systems --mock-base-platforms --mock-utilities --mock-base-utilities -p --profile --sorted-profile --lines --profile-restrictions -v --verbose --stacktrace -V --version"
     else
-        RAMBLE_COMPREPLY="attributes clean commands config create data debug deployment docs edit filter-groups help info license list mirror on python repo results software-definitions style unit-test workspace"
+        RAMBLE_COMPREPLY="attributes campaign clean commands config create data debug deployment diff docs edit filter-groups help info license list mirror on plugins python relay repo results software-definitions style ui unit-test workspace"
     fi
 }
 
@@ -313,6 +313,60 @@ _ramble_attributes() {
     if $list_options
     then
         RAMBLE_COMPREPLY="-h --help --defined --undefined -a --all --by-attribute --applications --modifiers --package_managers --workflow_managers --systems --platforms --base_classes --base_applications --base_modifiers --base_package_managers --base_workflow_managers --base_systems --base_platforms --utilities --base_utilities --maintainers --tags"
+    else
+        RAMBLE_COMPREPLY=""
+    fi
+}
+
+_ramble_campaign() {
+    if $list_options
+    then
+        RAMBLE_COMPREPLY="-h --help"
+    else
+        RAMBLE_COMPREPLY="compile advance status verify export"
+    fi
+}
+
+_ramble_campaign_compile() {
+    if $list_options
+    then
+        RAMBLE_COMPREPLY="-h --help --ir-dump -o --output --strict-compat --campaign-id --json"
+    else
+        RAMBLE_COMPREPLY=""
+    fi
+}
+
+_ramble_campaign_advance() {
+    if $list_options
+    then
+        RAMBLE_COMPREPLY="-h --help --state-store --caller-id --lease-ttl --release-human-gate --no-dispatch --json"
+    else
+        RAMBLE_COMPREPLY=""
+    fi
+}
+
+_ramble_campaign_status() {
+    if $list_options
+    then
+        RAMBLE_COMPREPLY="-h --help --state-store -l --lakehouse --ir --json"
+    else
+        RAMBLE_COMPREPLY=""
+    fi
+}
+
+_ramble_campaign_verify() {
+    if $list_options
+    then
+        RAMBLE_COMPREPLY="-h --help -l --lakehouse --campaign-id --baseline-dir --format -o --output --strict --allow-incomplete --write-lakehouse --no-duckdb"
+    else
+        RAMBLE_COMPREPLY=""
+    fi
+}
+
+_ramble_campaign_export() {
+    if $list_options
+    then
+        RAMBLE_COMPREPLY="-h --help --run-id -l --lakehouse --cas-root --format -o --output --attempt --campaign-id --all-campaigns --no-duckdb"
     else
         RAMBLE_COMPREPLY=""
     fi
@@ -463,6 +517,15 @@ _ramble_deployment_pull() {
     RAMBLE_COMPREPLY="-h --help --deployment-path -p -u"
 }
 
+_ramble_diff() {
+    if $list_options
+    then
+        RAMBLE_COMPREPLY="-h --help -l --lakehouse --other-lakehouse --only --format --campaign-id --all-campaigns --no-duckdb"
+    else
+        RAMBLE_COMPREPLY=""
+    fi
+}
+
 _ramble_docs() {
     RAMBLE_COMPREPLY="-h --help"
 }
@@ -594,7 +657,25 @@ _ramble_mirror_list() {
 }
 
 _ramble_on() {
-    RAMBLE_COMPREPLY="-h --help --executor --enable-per-experiment-prints --suppress-run-header --where --exclude-where --filter-tags --fg --filter-group --efg --exclude-filter-group"
+    if $list_options
+    then
+        RAMBLE_COMPREPLY="-h --help --executor --enable-per-experiment-prints --suppress-run-header --where --exclude-where --filter-tags --fg --filter-group --efg --exclude-filter-group -f --file --materialize --workdir --scratch-root --system --mod --var --param --preset --container --uv-lock --nodes --ranks-per-node --gpus --walltime --retry-attempts --walltime-chain --state-store --name --dry-run --ir-dump --no-duckdb"
+    else
+        RAMBLE_COMPREPLY=""
+    fi
+}
+
+_ramble_plugins() {
+    if $list_options
+    then
+        RAMBLE_COMPREPLY="-h --help"
+    else
+        RAMBLE_COMPREPLY="list"
+    fi
+}
+
+_ramble_plugins_list() {
+    RAMBLE_COMPREPLY="-h --help --doctor --group --json"
 }
 
 _ramble_python() {
@@ -604,6 +685,10 @@ _ramble_python() {
     else
         RAMBLE_COMPREPLY=""
     fi
+}
+
+_ramble_relay() {
+    RAMBLE_COMPREPLY="-h --help --system --state-store --local-store --work-root --campaign-id --once --poll-interval --max-ticks --max-queued-jobs --capability --json"
 }
 
 _ramble_repo() {
@@ -685,6 +770,15 @@ _ramble_style() {
     fi
 }
 
+_ramble_ui() {
+    if $list_options
+    then
+        RAMBLE_COMPREPLY="-h --help -l --lakehouse --host --port --unix-socket --allow-remote-bind --campaign-id --no-duckdb --token --smoke-check"
+    else
+        RAMBLE_COMPREPLY=""
+    fi
+}
+
 _ramble_unit_test() {
     if $list_options
     then
@@ -699,7 +793,7 @@ _ramble_workspace() {
     then
         RAMBLE_COMPREPLY="-h --help"
     else
-        RAMBLE_COMPREPLY="activate archive bootstrap deactivate create concretize config setup analyze push-to-cache info edit mirror experiment-logs list remove generate-config manage"
+        RAMBLE_COMPREPLY="activate archive bootstrap clean deactivate create concretize config setup analyze export inspect query watch push-to-cache info edit mirror experiment-logs list remove generate-config manage"
     fi
 }
 
@@ -717,7 +811,11 @@ _ramble_workspace_archive() {
 }
 
 _ramble_workspace_bootstrap() {
-    RAMBLE_COMPREPLY="-h --help --where --exclude-where --filter-tags --dry-run"
+    RAMBLE_COMPREPLY="-h --help --materialize --where --exclude-where --filter-tags --dry-run"
+}
+
+_ramble_workspace_clean() {
+    RAMBLE_COMPREPLY="-h --help --staging --clean-staging --materialized --inspected --experiments -a --all -l --lakehouse --dry-run --no-duckdb --json"
 }
 
 _ramble_workspace_deactivate() {
@@ -727,7 +825,7 @@ _ramble_workspace_deactivate() {
 _ramble_workspace_create() {
     if $list_options
     then
-        RAMBLE_COMPREPLY="-h --help -c --config -t --template_execute -d --dir --software-dir --inputs-dir --parent-dir -a --activate -n --no-comments --dry-run"
+        RAMBLE_COMPREPLY="-h --help -c --config -t --template_execute -d --dir --software-dir --inputs-dir --parent-dir -a --activate -n --no-comments --materialize --dry-run"
     else
         RAMBLE_COMPREPLY=""
     fi
@@ -742,11 +840,47 @@ _ramble_workspace_config() {
 }
 
 _ramble_workspace_setup() {
-    RAMBLE_COMPREPLY="-h --help --dry-run --phases --include-phase-dependencies --where --exclude-where --filter-tags --profile-phase --profile-phase-output --fg --filter-group --efg --exclude-filter-group"
+    RAMBLE_COMPREPLY="-h --help --dry-run --materialize --ir-dump --clean-staging --phases --include-phase-dependencies --where --exclude-where --filter-tags --profile-phase --profile-phase-output --fg --filter-group --efg --exclude-filter-group"
 }
 
 _ramble_workspace_analyze() {
-    RAMBLE_COMPREPLY="-h --help -f --formats -u --upload -p --print-results --fom-origin-types -s --summary-only --phases --include-phase-dependencies --where --exclude-where --filter-tags --profile-phase --profile-phase-output --fg --filter-group --efg --exclude-filter-group --dry-run"
+    RAMBLE_COMPREPLY="-h --help -f --formats -u --upload -p --print-results --fom-origin-types -s --summary-only --phases --include-phase-dependencies --where --exclude-where --filter-tags --profile-phase --profile-phase-output --fg --filter-group --efg --exclude-filter-group --verify --verify-format --verify-output --strict --allow-incomplete --baseline-dir --no-lakehouse --no-duckdb --campaign-id --dry-run"
+}
+
+_ramble_workspace_export() {
+    if $list_options
+    then
+        RAMBLE_COMPREPLY="-h --help --run-id -l --lakehouse --cas-root --format -o --output --attempt --campaign-id --all-campaigns --no-duckdb --dry-run"
+    else
+        RAMBLE_COMPREPLY=""
+    fi
+}
+
+_ramble_workspace_inspect() {
+    if $list_options
+    then
+        RAMBLE_COMPREPLY="-h --help --where --exclude-where --filter-tags --fg --filter-group --efg --exclude-filter-group -l --lakehouse --cas-root --materialize --dest --dry-run --limit --attempt --include-artifacts --verify-hashes --no-duckdb --campaign-id --all-campaigns --json"
+    else
+        RAMBLE_COMPREPLY=""
+    fi
+}
+
+_ramble_workspace_query() {
+    if $list_options
+    then
+        RAMBLE_COMPREPLY="-h --help -f --sql-file -l --lakehouse --format --campaign-id --no-duckdb -o --output --dry-run"
+    else
+        RAMBLE_COMPREPLY=""
+    fi
+}
+
+_ramble_workspace_watch() {
+    if $list_options
+    then
+        RAMBLE_COMPREPLY="-h --help --state-store -l --lakehouse --metric --once --interval --max-iterations --plain --width --campaign-id --all-campaigns --no-duckdb --dry-run"
+    else
+        RAMBLE_COMPREPLY=""
+    fi
 }
 
 _ramble_workspace_push_to_cache() {

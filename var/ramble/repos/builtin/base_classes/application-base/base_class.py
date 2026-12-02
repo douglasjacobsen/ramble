@@ -258,6 +258,7 @@ class ApplicationBase(ObjectMixin, metaclass=DirectiveMeta):
             "modifier_artifacts": [],
         }
         self.experiment_hash = None
+        self._inventory_cas_digest: Optional[str] = None
 
         self.license_path = ""
         self.license_file = ""
@@ -3288,6 +3289,33 @@ class ApplicationBase(ObjectMixin, metaclass=DirectiveMeta):
             "templates": [],
         }
         self.experiment_hash = None
+        self._inventory_cas_digest: Optional[str] = None
+
+    def _use_lazy_inventory(self, workspace, inventory_file: str) -> bool:
+        """Return True when experiment inventory should be stored in Catalog/CAS."""
+        explicit_mode = getattr(workspace, "_ramble_materialize_mode", None)
+        if explicit_mode is not None:
+            if explicit_mode in ("lazy", "ephemeral"):
+                return True
+            if explicit_mode == "eager":
+                return False
+
+        cfg_mode = ramble.config.get("config:materialize", default="eager")
+        if cfg_mode in ("lazy", "ephemeral"):
+            return True
+
+        if os.path.exists(inventory_file):
+            return False
+
+        ws_root = getattr(workspace, "root", None)
+        if not ws_root or not os.path.isdir(os.path.join(ws_root, ".ramble")):
+            return False
+
+        from ramble.lakehouse.inventory_store import (
+            is_lazy_inventory_workspace,
+        )
+
+        return is_lazy_inventory_workspace(ws_root)
 
     def populate_inventory(
         self,
@@ -3325,8 +3353,31 @@ class ApplicationBase(ObjectMixin, metaclass=DirectiveMeta):
             "config:overwrite_inventories", default=False
         )
 
+        use_lazy = self._use_lazy_inventory(workspace, inventory_file)
+        inventory_store = None
         existing_hash = None
-        if os.path.exists(inventory_file) and not force:
+        existing_cas_digest = None
+        if use_lazy:
+            inventory_store = getattr(
+                workspace, "_ramble_active_inventory_store", None
+            )
+            if inventory_store is None:
+                from ramble.lakehouse.inventory_store import (
+                    CatalogCASInventoryStore,
+                )
+
+                inventory_store = CatalogCASInventoryStore(workspace.root)
+            if not force:
+                existing_inventory, existing_cas_digest = (
+                    inventory_store.get_inventory(
+                        self.expander.experiment_namespace
+                    )
+                )
+                if existing_inventory is not None:
+                    existing_hash = ramble.util.hashing.hash_json(
+                        existing_inventory
+                    )
+        elif os.path.exists(inventory_file) and not force:
             with open(inventory_file, encoding="utf-8") as f:
                 existing_inventory = json_util.load(f)
             existing_hash = ramble.util.hashing.hash_json(existing_inventory)
@@ -3459,9 +3510,18 @@ class ApplicationBase(ObjectMixin, metaclass=DirectiveMeta):
             writable = False
 
         if changed and writable:
-            with lk.WriteTransaction(self.experiment_lock):
-                with open(inventory_file, "w+", encoding="utf-8") as f:
-                    json_util.dump(self.hash_inventory, f)
+            if use_lazy and inventory_store is not None:
+                self._inventory_cas_digest = inventory_store.put_inventory(
+                    self.expander.experiment_namespace,
+                    self.hash_inventory,
+                    self.experiment_hash,
+                )
+            else:
+                with lk.WriteTransaction(self.experiment_lock):
+                    with open(inventory_file, "w+", encoding="utf-8") as f:
+                        json_util.dump(self.hash_inventory, f)
+        elif use_lazy:
+            self._inventory_cas_digest = existing_cas_digest
 
         return changed
 
@@ -3479,6 +3539,13 @@ class ApplicationBase(ObjectMixin, metaclass=DirectiveMeta):
         import glob
 
         experiment_run_dir = self.expander.experiment_run_dir
+        if not os.path.isdir(experiment_run_dir):
+            logger.debug(
+                f"Skipping unmaterialized experiment directory during archive: "
+                f"{experiment_run_dir}"
+            )
+            return
+
         ws_archive_dir = workspace.latest_archive_path
 
         rel_exp_dir = os.path.relpath(experiment_run_dir, workspace.root)

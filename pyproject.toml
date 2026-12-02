@@ -15,6 +15,163 @@ classifiers = [
 ]
 dynamic = ["dependencies"]
 
+[project.optional-dependencies]
+# DuckDB + Apache Parquet Result Lakehouse (RFC 002)
+lakehouse = [
+    "duckdb>=1.1.0",
+    "pyarrow>=16.0.0",
+]
+# OpenTelemetry SDK/OTLP collector + lightweight tfevents bridge (RFC 002)
+otel = [
+    "opentelemetry-api>=1.25.0",
+    "opentelemetry-sdk>=1.25.0",
+    "opentelemetry-proto>=1.25.0",
+    "opentelemetry-exporter-otlp-proto-http>=1.25.0",
+    "protobuf>=4.25.0",
+    "tensorboard-data-server>=0.7.2",
+]
+# Adaptive HPO & Bayesian search drivers (RFC 004)
+hpo = [
+    "optuna>=3.6.0",
+]
+hpo-ax = [
+    "ramble[hpo]",
+    "ax-platform>=0.4.0",
+]
+# In-allocation dynamic pilot executors (RFC 004)
+workflows = [
+    "parsl>=2024.8.0",
+    "ray>=2.30.0",
+]
+# Cloud StateStores, K8s/Kueue, v1 BigQuery uploader, and opt-in bigquery_lakehouse sink
+cloud = [
+    "google-cloud-storage>=2.16.0",
+    "boto3>=1.34.0",
+    "azure-storage-blob>=12.20.0",
+    "kubernetes>=29.0.0",
+    "google-cloud-bigquery>=3.20.0",
+    "google-cloud-firestore>=2.16.0",
+    "psycopg[binary]>=3.1.0",
+]
+# Statistical verification & multi-run profiler analysis (RFC 004)
+analysis = [
+    "ramble[lakehouse]",
+    "llnl-thicket>=2024.1.0",
+    "llnl-hatchet>=2024.1.0",
+    "scipy>=1.12.0",
+    "polars>=1.0.0",
+]
+# Zero-daemon local read-only web explorer over DuckDB/Parquet (RFC 004)
+ui = [
+    "ramble[lakehouse]",
+    "starlette>=0.38.0",
+    "uvicorn>=0.30.0",
+]
+# Full workstation / CI developer bundle
+all = [
+    "ramble[lakehouse,otel,hpo,workflows,cloud,analysis,ui]",
+]
+
+# --- Canonical importlib.metadata Entry-Point Groups (RFC 003 Section 5.2 / ADR-15) ---
+[project.entry-points."ramble.state_stores"]
+file = "ramble.state.file_store:FileStateStore"
+gs = "ramble.state.cloud_object:GcsStateStore"
+s3 = "ramble.state.cloud_object:S3StateStore"
+az = "ramble.state.cloud_object:AzureBlobStateStore"
+abfs = "ramble.state.cloud_object:AzureBlobStateStore"
+postgres = "ramble.state.remote_db:PostgresStateStore"
+postgresql = "ramble.state.remote_db:PostgresStateStore"
+firestore = "ramble.state.remote_db:FirestoreStateStore"
+libsql = "ramble.state.remote_db:LibSqlStateStore"
+https = "ramble.state.remote_db:HttpStateStore"
+http = "ramble.state.remote_db:HttpStateStore"
+
+[project.entry-points."ramble.env_layers"]
+spack = "ramble.env.layers.spack:SpackLayer"
+container = "ramble.env.layers.container:ContainerLayer"
+modules = "ramble.env.layers.modules:ModuleLayer"
+eessi = "ramble.env.layers.modules:EessiLayer"
+host_fabric = "ramble.env.layers.host_fabric:HostFabricLayer"
+python_uv = "ramble.env.layers.python:UvPythonLayer"
+python_pip = "ramble.env.layers.python:PipPythonLayer"
+uv = "ramble.env.layers.python:UvPythonLayer"
+pip = "ramble.env.layers.python:PipPythonLayer"
+git_overlay = "ramble.env.layers.git_overlay:GitOverlayLayer"
+user_managed = "ramble.env.layers.user_managed:UserManagedLayer"
+
+[project.entry-points."ramble.searchers"]
+grid = "ramble.campaign.searchers.grid:GridSearcher"
+random = "ramble.campaign.searchers.random:RandomSearcher"
+optuna = "ramble.campaign.searchers.optuna:OptunaSearcher"
+ax = "ramble.campaign.searchers.ax:AxSearcher"
+asha = "ramble.campaign.searchers.asha:AshaPruner"
+
+[project.entry-points."ramble.fault_classifiers"]
+slurm = "ramble.execution.faults.classifiers:SlurmFaultClassifier"
+flux = "ramble.execution.faults.classifiers:FluxFaultClassifier"
+k8s = "ramble.execution.faults.classifiers:KubernetesFaultClassifier"
+walltime = "ramble.execution.faults.classifiers:WalltimeFaultClassifier"
+dcgm_xid = "ramble.execution.faults.classifiers:DcgmXidFaultClassifier"
+nccl = "ramble.execution.faults.classifiers:NcclTimeoutFaultClassifier"
+oom = "ramble.execution.faults.classifiers:OomFaultClassifier"
+app_error = "ramble.execution.faults.classifiers:AppErrorFaultClassifier"
+"builtin.scheduler" = "ramble.execution.faults.classifiers:SchedulerCompositeClassifier"
+"builtin.dcgm" = "ramble.execution.faults.classifiers:DcgmXidFaultClassifier"
+"builtin.nccl" = "ramble.execution.faults.classifiers:NcclTimeoutFaultClassifier"
+
+[project.entry-points."ramble.sinks"]
+mlflow = "ramble.track.sinks.mlflow:MlflowSink"
+aim = "ramble.track.sinks.aim:AimSink"
+wandb = "ramble.track.sinks.wandb:WandbSink"
+prometheus = "ramble.track.sinks.prometheus:PrometheusSink"
+v1_uploader = "ramble.track.sinks.v1_uploader:V1UploaderSink"
+bigquery_lakehouse = "ramble.track.sinks.bigquery_lakehouse:BigQueryLakehouseSink"
+
+[project.entry-points."ramble.assertions"]
+string = "ramble.verify.evaluators.legacy:StringCriterionEvaluator"
+fom_comparison = "ramble.verify.evaluators.legacy:FomComparisonEvaluator"
+application_function = "ramble.verify.evaluators.legacy:AppFunctionEvaluator"
+numerical_diff = "ramble.verify.evaluators.numerical:NumericalDiffEvaluator"
+baseline_compare = "ramble.verify.evaluators.baseline:BaselineCompareEvaluator"
+campaign_invariant = "ramble.verify.evaluators.invariant:CampaignInvariantEvaluator"
+
+[project.entry-points."ramble.analyzers"]
+scaling = "ramble.analyze.plugins.scaling:ScalingAnalyzer"
+mfu = "ramble.analyze.plugins.mfu:MfuAnalyzer"
+pareto = "ramble.analyze.plugins.pareto:ParetoAnalyzer"
+stat_diff = "ramble.analyze.plugins.stat_diff:StatisticalDiffAnalyzer"
+thicket = "ramble.analyze.plugins.thicket:ThicketBridgeAnalyzer"
+hatchet = "ramble.analyze.plugins.hatchet:HatchetBridgeAnalyzer"
+kineto_profile = "ramble.analyze.plugins.profilers:KinetoProfilerAnalyzer"
+nsys_profile = "ramble.analyze.plugins.profilers:NsysProfilerAnalyzer"
+json_v1 = "ramble.analyze.v1_readers:JsonV1ResultsReader"
+sql_v1 = "ramble.analyze.v1_readers:SqlV1ResultsReader"
+bigquery_v1 = "ramble.analyze.v1_readers:BigQueryV1ResultsReader"
+
+[project.entry-points."ramble.execution_compilers"]
+slurm_pyxis = "ramble.execution.compilers.slurm:SlurmPyxisCompiler"
+slurm = "ramble.execution.compilers.slurm:SlurmCompiler"
+flux = "ramble.execution.compilers.flux:FluxCompiler"
+k8s_jobset = "ramble.execution.compilers.k8s:KubernetesJobSetCompiler"
+k8s_pytorchjob = "ramble.execution.compilers.k8s:KubernetesPyTorchJobCompiler"
+k8s_mpijob = "ramble.execution.compilers.k8s:KubernetesMPIJobCompiler"
+local = "ramble.execution.compilers.local:LocalCompiler"
+cloud_batch = "ramble.execution.compilers.cloud_batch:CloudBatchCompiler"
+
+[project.entry-points."ramble.env_compat_rules"]
+spack_python_abi_isolation = "ramble.env.compat.rules:SpackPythonAbiIsolationRule"
+container_python_nested_overlay = "ramble.env.compat.rules:ContainerPythonNestedOverlayRule"
+container_host_fabric_injection = "ramble.env.compat.rules:ContainerHostFabricInjectionRule"
+modules_python_toolchain_capture = "ramble.env.compat.rules:ModulesPythonToolchainCaptureRule"
+
+[project.entry-points."ramble.drivers"]
+watch = "ramble.campaign.drivers.watch:WatchDriver"
+chained = "ramble.campaign.drivers.chained:ChainedDriver"
+epilogue = "ramble.campaign.drivers.epilogue:EpilogueDriver"
+pilot_flux = "ramble.campaign.drivers.pilots:FluxPilotDriver"
+pilot_parsl = "ramble.campaign.drivers.pilots:ParslPilotDriver"
+pilot_ray = "ramble.campaign.drivers.pilots:RayPilotDriver"
+
 [tool.setuptools.dynamic]
 dependencies = {file = ["requirements.txt"]}
 

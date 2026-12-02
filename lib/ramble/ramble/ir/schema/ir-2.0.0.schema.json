@@ -1,0 +1,583 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://ramble.readthedocs.io/schemas/ir/2.0.0/ir.schema.json",
+  "title": "Ramble 2.0 Canonical IR Schema",
+  "oneOf": [
+    { "$ref": "#/$defs/CampaignIR" },
+    { "$ref": "#/$defs/ExperimentIR" }
+  ],
+  "$defs": {
+    "SemVer": {
+      "type": "string",
+      "pattern": "^(0|[1-9]\\d*)\\.(0|[1-9]\\d*)\\.(0|[1-9]\\d*)(?:-[0-9A-Za-z.-]+)?$"
+    },
+    "CampaignId": {
+      "type": "string",
+      "pattern": "^(?:[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}|[0-7][0-9A-HJKMNP-TV-Z]{25})$"
+    },
+    "RunId": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]{1,127}$"
+    },
+    "Sha256Digest": {
+      "type": "string",
+      "pattern": "^sha256:[0-9a-f]{64}$"
+    },
+    "AttemptNumber": {
+      "type": "integer",
+      "minimum": 1
+    },
+    "ExtensionsMap": {
+      "type": "object",
+      "additionalProperties": { "type": "object" },
+      "default": {}
+    },
+    "RunStatus": {
+      "type": "string",
+      "enum": [
+        "PENDING", "STAGING", "QUEUED", "RUNNING", "PREEMPTED",
+        "WALLTIME_LIMIT", "HW_FAULT", "RESUMING", "VERIFYING",
+        "SUCCEEDED", "FAILED", "EARLY_STOPPED", "CANCELED"
+      ]
+    },
+    "FaultClass": {
+      "type": "string",
+      "enum": [
+        "WALLTIME_LIMIT", "PREEMPTED", "GPU_XID", "NCCL_TIMEOUT",
+        "NODE_UNREACHABLE", "OOM", "APP_ERROR", "UNKNOWN"
+      ]
+    },
+    "ArtifactRole": {
+      "type": "string",
+      "enum": [
+        "input", "checkpoint", "model", "profile_cali", "trace_kineto",
+        "trace_nsys", "trace_xprof", "otel_spans", "ro_crate", "lockfile", "log"
+      ]
+    },
+    "StorageMode": {
+      "type": "string",
+      "enum": ["cas", "reference"]
+    },
+    "RetentionPolicyIR": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "keep_latest": { "type": ["integer", "null"], "minimum": 1 },
+        "keep_best_k": { "type": ["integer", "null"], "minimum": 1 },
+        "metric_name": { "type": ["string", "null"] },
+        "metric_mode": { "type": ["string", "null"], "enum": ["min", "max", null] },
+        "prune_on_success": { "type": "boolean", "default": false },
+        "min_age_sec": { "type": "number", "minimum": 0, "default": 120.0 },
+        "protect_dag_referenced": { "type": "boolean", "default": true },
+        "managed_root_prefixes": { "type": "array", "items": { "type": "string" } }
+      }
+    },
+    "ArtifactRefIR": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["artifact_id", "role", "storage_mode", "uri"],
+      "properties": {
+        "artifact_id": { "type": "string", "minLength": 1 },
+        "role": { "$ref": "#/$defs/ArtifactRole" },
+        "storage_mode": { "$ref": "#/$defs/StorageMode" },
+        "uri": { "type": "string", "minLength": 1 },
+        "sha256_or_fingerprint": { "type": ["string", "null"] },
+        "size_bytes": { "type": ["integer", "null"], "minimum": 0 },
+        "croissant_uri": { "type": ["string", "null"] },
+        "retention_policy": { "$ref": "#/$defs/RetentionPolicyIR" },
+        "attempt": { "oneOf": [{ "$ref": "#/$defs/AttemptNumber" }, { "type": "null" }] },
+        "media_type": { "type": ["string", "null"] },
+        "metadata": { "type": "object" }
+      }
+    },
+    "MountSpecIR": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["source", "target"],
+      "properties": {
+        "source": { "type": "string", "minLength": 1 },
+        "target": { "type": "string", "minLength": 1 },
+        "read_only": { "type": "boolean", "default": false },
+        "kind": { "type": "string", "enum": ["bind", "tmpfs", "volume", "pvc"], "default": "bind" }
+      }
+    },
+    "LayerIR": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["name", "kind", "namespace", "order_index"],
+      "properties": {
+        "name": { "type": "string", "minLength": 1 },
+        "kind": {
+          "type": "string",
+          "enum": [
+            "container", "spack", "modules", "eessi", "host_fabric",
+            "python_uv", "python_pip", "git_overlay", "user_managed", "custom"
+          ]
+        },
+        "namespace": {
+          "type": "string",
+          "enum": ["container", "spack", "modules", "host_fabric", "python", "custom"]
+        },
+        "order_index": { "type": "integer", "minimum": 0 },
+        "spec": { "type": "object" },
+        "mounts": { "type": "array", "items": { "$ref": "#/$defs/MountSpecIR" } },
+        "env_vars": { "type": "object", "additionalProperties": { "type": "string" } },
+        "launcher_flags": { "type": "array", "items": { "type": "string" } },
+        "toolchain_paths": { "type": "object", "additionalProperties": { "type": "string" } },
+        "lock_digest": { "oneOf": [{ "$ref": "#/$defs/Sha256Digest" }, { "type": "null" }] },
+        "lock_artifact_id": { "type": ["string", "null"] }
+      }
+    },
+    "EnvironmentStackIR": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["schema_version", "stack_id", "layers", "env_hash"],
+      "properties": {
+        "schema_version": { "$ref": "#/$defs/SemVer" },
+        "stack_id": { "type": "string", "minLength": 1 },
+        "layers": { "type": "array", "items": { "$ref": "#/$defs/LayerIR" } },
+        "env_hash": { "$ref": "#/$defs/Sha256Digest" },
+        "target_arch": { "type": "string", "default": "x86_64" },
+        "target_os": { "type": "string", "default": "linux" },
+        "locked": { "type": "boolean", "default": false },
+        "preset": { "type": ["string", "null"] },
+        "pairwise_rules": { "type": "array", "items": { "type": "string" } },
+        "lock_artifacts": { "type": "array", "items": { "$ref": "#/$defs/ArtifactRefIR" } },
+        "extensions": { "$ref": "#/$defs/ExtensionsMap" }
+      }
+    },
+    "MetricExtractorIR": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["name", "source", "context"],
+      "properties": {
+        "name": { "type": "string", "minLength": 1 },
+        "source": { "type": "string", "enum": ["regex", "parser", "sdk", "profiler"] },
+        "context": { "type": "string", "enum": ["fom", "train", "eval", "hw"] },
+        "pattern": { "type": ["string", "null"] },
+        "group_name": { "type": ["string", "null"] },
+        "unit": { "type": "string" },
+        "log_file": { "type": "string" },
+        "fom_context_name": { "type": ["string", "null"] },
+        "fom_context_regex": { "type": ["string", "null"] },
+        "fom_type": { "type": "string" },
+        "higher_is_better": { "type": ["boolean", "null"] },
+        "parser_ref": { "type": ["string", "null"] },
+        "params": { "type": "object" }
+      }
+    },
+    "ModifierIR": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["name", "mode"],
+      "properties": {
+        "name": { "type": "string", "minLength": 1 },
+        "mode": { "type": "string", "minLength": 1 },
+        "priority": { "type": "integer", "default": 50 },
+        "params": { "type": "object" },
+        "claims": { "type": "array", "items": { "type": "string" } },
+        "requires": { "type": "array", "items": { "type": "string" } },
+        "conflicts_with": { "type": "array", "items": { "type": "string" } },
+        "on_executables": { "type": "array", "items": { "type": "string" } },
+        "env_vars": { "type": "object", "additionalProperties": { "type": "string" } },
+        "package_specs": { "type": "object" },
+        "metric_extractors": { "type": "array", "items": { "$ref": "#/$defs/MetricExtractorIR" } },
+        "source_ref": { "type": ["string", "null"] },
+        "extensions": { "$ref": "#/$defs/ExtensionsMap" }
+      }
+    },
+    "HardwareTopologyIR": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "arch": { "type": "string" },
+        "os_family": { "type": "string", "default": "linux" },
+        "total_nodes": { "type": ["integer", "null"], "minimum": 1 },
+        "cpu_model": { "type": ["string", "null"] },
+        "cores_per_node": { "type": ["integer", "null"], "minimum": 1 },
+        "memory_gb_per_node": { "type": ["number", "null"], "exclusiveMinimum": 0 },
+        "gpu_vendor": { "type": ["string", "null"] },
+        "gpu_model": { "type": ["string", "null"] },
+        "gpus_per_node": { "type": "integer", "minimum": 0 },
+        "peak_tflops": { "type": "object", "additionalProperties": { "type": "number", "exclusiveMinimum": 0 } },
+        "interconnect": { "type": ["string", "null"] },
+        "driver_version": { "type": ["string", "null"] },
+        "firmware_info": { "type": "object", "additionalProperties": { "type": "string" } }
+      }
+    },
+    "SystemProfileIR": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["name", "workflow_manager", "dispatch_mode"],
+      "properties": {
+        "name": { "type": "string", "minLength": 1 },
+        "workflow_manager": { "type": "string", "minLength": 1 },
+        "dispatch_mode": { "type": "string", "enum": ["direct_push", "pull_relay"] },
+        "platform": { "type": ["string", "null"] },
+        "hardware": { "$ref": "#/$defs/HardwareTopologyIR" },
+        "scheduler_config": { "type": "object" },
+        "default_env_layers": { "type": "array", "items": { "$ref": "#/$defs/LayerIR" } },
+        "default_modifiers": { "type": "array", "items": { "$ref": "#/$defs/ModifierIR" } },
+        "scratch_root": { "type": ["string", "null"] },
+        "air_gapped": { "type": "boolean" },
+        "can_submit_from_compute": { "type": "boolean", "default": true },
+        "extra_capabilities": { "type": "array", "items": { "type": "string" } },
+        "k8s_advisory_node_taint": { "type": "boolean", "default": false },
+        "variables": { "type": "object" },
+        "source_ref": { "type": ["string", "null"] },
+        "extensions": { "$ref": "#/$defs/ExtensionsMap" }
+      }
+    },
+    "ExecutableIR": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["name"],
+      "properties": {
+        "name": { "type": "string", "minLength": 1 },
+        "argv": { "type": "array", "items": { "type": "string" } },
+        "shell_template": { "type": ["string", "null"] },
+        "use_mpi": { "type": "boolean" },
+        "redirect": { "type": ["string", "null"] },
+        "output_capture": { "type": "string", "enum": ["redirect", "tee", "none"] },
+        "working_subdir": { "type": ["string", "null"] },
+        "env_vars": { "type": "object", "additionalProperties": { "type": "string" } }
+      }
+    },
+    "WorkloadIR": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["name", "application", "authoring_tier", "executables"],
+      "properties": {
+        "name": { "type": "string", "minLength": 1 },
+        "application": { "type": "string", "minLength": 1 },
+        "authoring_tier": { "type": "integer", "enum": [1, 2, 3] },
+        "executables": { "type": "array", "minItems": 1, "items": { "$ref": "#/$defs/ExecutableIR" } },
+        "inputs": { "type": "array", "items": { "$ref": "#/$defs/ArtifactRefIR" } },
+        "variables": { "type": "object" },
+        "env_vars": { "type": "object", "additionalProperties": { "type": "string" } },
+        "metric_extractors": { "type": "array", "items": { "$ref": "#/$defs/MetricExtractorIR" } },
+        "tags": { "type": "array", "items": { "type": "string" } },
+        "source_ref": { "type": ["string", "null"] },
+        "extensions": { "$ref": "#/$defs/ExtensionsMap" }
+      }
+    },
+    "ResourceRequestIR": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "nodes": { "type": "integer", "minimum": 1 },
+        "ranks_per_node": { "type": "integer", "minimum": 1 },
+        "total_ranks": { "type": ["integer", "null"], "minimum": 1 },
+        "cpus_per_rank": { "type": "integer", "minimum": 1 },
+        "gpus_per_node": { "type": "integer", "minimum": 0 },
+        "gpu_type": { "type": ["string", "null"] },
+        "memory_gb_per_node": { "type": ["number", "null"], "exclusiveMinimum": 0 },
+        "walltime_sec": { "type": ["integer", "null"], "minimum": 1 },
+        "partition_or_queue": { "type": ["string", "null"] },
+        "account_or_project": { "type": ["string", "null"] },
+        "exclusive_nodes": { "type": "boolean" },
+        "spot_or_preemptible": { "type": "boolean" },
+        "extra": { "type": "object" }
+      }
+    },
+    "ScopeCommandIR": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["name", "owner"],
+      "properties": {
+        "name": { "type": "string", "minLength": 1 },
+        "owner": { "type": "string", "minLength": 1 },
+        "priority": { "type": "integer" },
+        "argv": { "type": "array", "items": { "type": "string" } },
+        "shell": { "type": ["string", "null"] },
+        "run_on": { "type": "string", "enum": ["head_node", "all_nodes"] },
+        "ignore_errors": { "type": "boolean" },
+        "timeout_sec": { "type": ["integer", "null"], "minimum": 1 },
+        "env_vars": { "type": "object", "additionalProperties": { "type": "string" } }
+      }
+    },
+    "SidecarSpecIR": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["name", "owner"],
+      "properties": {
+        "name": { "type": "string", "minLength": 1 },
+        "owner": { "type": "string", "minLength": 1 },
+        "argv": { "type": "array", "items": { "type": "string" } },
+        "shell": { "type": ["string", "null"] },
+        "image": { "type": ["string", "null"] },
+        "env_vars": { "type": "object", "additionalProperties": { "type": "string" } },
+        "readiness_probe": { "type": ["string", "null"] },
+        "shutdown_signal": { "type": "string" },
+        "shutdown_grace_sec": { "type": "integer", "minimum": 0 },
+        "mounts": { "type": "array", "items": { "$ref": "#/$defs/MountSpecIR" } }
+      }
+    },
+    "OuterLauncherIR": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["backend"],
+      "properties": {
+        "backend": { "type": "string", "minLength": 1 },
+        "scheduler_directives": { "type": "object" },
+        "launcher_binary": { "type": ["string", "null"] },
+        "launcher_flags": { "type": "array", "items": { "type": "string" } },
+        "container_image": { "type": ["string", "null"] },
+        "container_runtime": { "type": ["string", "null"] },
+        "mounts": { "type": "array", "items": { "$ref": "#/$defs/MountSpecIR" } },
+        "excluded_nodes": { "type": "array", "items": { "type": "string" } },
+        "k8s_kind": { "type": ["string", "null"] },
+        "k8s_local_queue": { "type": ["string", "null"] }
+      }
+    },
+    "RankWrapperIR": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["name", "owner", "priority"],
+      "properties": {
+        "name": { "type": "string", "minLength": 1 },
+        "owner": { "type": "string", "minLength": 1 },
+        "priority": { "type": "integer" },
+        "prefix_argv": { "type": "array", "items": { "type": "string" } },
+        "suffix_argv": { "type": "array", "items": { "type": "string" } },
+        "env_vars": { "type": "object", "additionalProperties": { "type": "string" } },
+        "on_executables": { "type": "array", "items": { "type": "string" } },
+        "legacy_rewrite_hook": { "type": ["string", "null"] }
+      }
+    },
+    "ExecutionPlanIR": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["schema_version", "run_id", "attempt", "outer_launcher"],
+      "properties": {
+        "schema_version": { "$ref": "#/$defs/SemVer" },
+        "run_id": { "$ref": "#/$defs/RunId" },
+        "attempt": { "$ref": "#/$defs/AttemptNumber" },
+        "outer_launcher": { "$ref": "#/$defs/OuterLauncherIR" },
+        "allocation_setup": { "type": "array", "items": { "$ref": "#/$defs/ScopeCommandIR" } },
+        "node_sidecars": { "type": "array", "items": { "$ref": "#/$defs/SidecarSpecIR" } },
+        "rank_wrappers": { "type": "array", "items": { "$ref": "#/$defs/RankWrapperIR" } },
+        "epilogue": { "type": "array", "items": { "$ref": "#/$defs/ScopeCommandIR" } },
+        "env_vars": { "type": "object", "additionalProperties": { "type": "string" } },
+        "working_dir": { "type": "string" },
+        "signal_forwarding": { "type": "object" },
+        "resume_checkpoint_ref": { "oneOf": [{ "$ref": "#/$defs/ArtifactRefIR" }, { "type": "null" }] },
+        "declared_claims": { "type": "array", "items": { "type": "string" } },
+        "conflicts_validated": { "type": "boolean" },
+        "plan_hash": { "oneOf": [{ "$ref": "#/$defs/Sha256Digest" }, { "type": "null" }] },
+        "extensions": { "$ref": "#/$defs/ExtensionsMap" }
+      }
+    },
+    "AssertionIR": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["name", "kind", "scope", "severity"],
+      "properties": {
+        "name": { "type": "string", "minLength": 1 },
+        "kind": {
+          "type": "string",
+          "enum": ["string", "fom_comparison", "application_function", "numerical_diff", "baseline_compare", "campaign_invariant"]
+        },
+        "scope": { "type": "string", "enum": ["run", "campaign"] },
+        "severity": { "type": "string", "enum": ["fail", "warn", "info"] },
+        "match_regex": { "type": ["string", "null"] },
+        "file_path": { "type": ["string", "null"] },
+        "anti_match": { "type": ["string", "null"] },
+        "fom_name": { "type": ["string", "null"] },
+        "fom_context": { "type": ["string", "null"] },
+        "fom_expression": { "type": ["string", "null"] },
+        "callable_ref": { "type": ["string", "null"] },
+        "target_metric": { "type": ["string", "null"] },
+        "target_artifact_role": { "oneOf": [{ "$ref": "#/$defs/ArtifactRole" }, { "type": "null" }] },
+        "expected_value": {},
+        "atol": { "type": ["number", "null"], "minimum": 0 },
+        "rtol": { "type": ["number", "null"], "minimum": 0 },
+        "bitwise_exact": { "type": "boolean" },
+        "baseline_source": { "type": ["string", "null"], "enum": ["git_file", "lakehouse_query", "rolling_last", "v1_results_db", null] },
+        "baseline_ref": { "type": ["string", "null"] },
+        "rolling_window": { "type": ["integer", "null"], "minimum": 1 },
+        "stat_test": { "type": "string", "enum": ["none", "pct_tolerance", "welch_t", "mann_whitney_u", "bootstrap_ci", "auto"] },
+        "alpha": { "type": "number", "exclusiveMinimum": 0, "exclusiveMaximum": 1 },
+        "min_samples": { "type": "integer", "minimum": 1 },
+        "pct_tolerance": { "type": ["number", "null"], "minimum": 0 },
+        "direction": { "type": "string", "enum": ["higher_is_better", "lower_is_better", "two_sided"] },
+        "invariant_expr": { "type": ["string", "null"] },
+        "params": { "type": "object" },
+        "extensions": { "$ref": "#/$defs/ExtensionsMap" }
+      }
+    },
+    "CheckpointContractIR": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "checkpoint_dir_var": { "type": "string" },
+        "attempt_var": { "type": "string" },
+        "preempt_signal": { "type": "string" },
+        "grace_period_sec": { "type": "integer", "minimum": 0 },
+        "resume_arg_template": { "type": ["string", "null"] },
+        "checkpoint_uri_template": { "type": ["string", "null"] },
+        "retention_policy": { "$ref": "#/$defs/RetentionPolicyIR" }
+      }
+    },
+    "RetryPolicyIR": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["max_attempts"],
+      "properties": {
+        "max_attempts": { "type": "integer", "minimum": 1 },
+        "retryable_faults": { "type": "array", "items": { "$ref": "#/$defs/FaultClass" } },
+        "non_retryable_faults": { "type": "array", "items": { "$ref": "#/$defs/FaultClass" } },
+        "walltime_chaining": { "type": "boolean" },
+        "max_walltime_chains": { "type": "integer", "minimum": 0 },
+        "backoff_initial_sec": { "type": "number", "minimum": 0 },
+        "backoff_multiplier": { "type": "number", "minimum": 1 },
+        "backoff_max_sec": { "type": "number", "minimum": 0 },
+        "jitter_ratio": { "type": "number", "minimum": 0, "maximum": 1 },
+        "exclude_faulty_nodes": { "type": "boolean" },
+        "fault_classifiers": { "type": "array", "items": { "type": "string" } },
+        "checkpoint_contract": { "oneOf": [{ "$ref": "#/$defs/CheckpointContractIR" }, { "type": "null" }] },
+        "extensions": { "$ref": "#/$defs/ExtensionsMap" }
+      }
+    },
+    "ProvenanceBundleIR": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["schema_version", "campaign_id"],
+      "properties": {
+        "schema_version": { "$ref": "#/$defs/SemVer" },
+        "campaign_id": { "$ref": "#/$defs/CampaignId" },
+        "run_id": { "oneOf": [{ "$ref": "#/$defs/RunId" }, { "type": "null" }] },
+        "attempt": { "oneOf": [{ "$ref": "#/$defs/AttemptNumber" }, { "type": "null" }] },
+        "env_hash": { "oneOf": [{ "$ref": "#/$defs/Sha256Digest" }, { "type": "null" }] },
+        "experiment_spec_hash": { "oneOf": [{ "$ref": "#/$defs/Sha256Digest" }, { "type": "null" }] },
+        "hardware_snapshot": { "oneOf": [{ "$ref": "#/$defs/HardwareTopologyIR" }, { "type": "null" }] },
+        "lockfile_refs": { "type": "array", "items": { "$ref": "#/$defs/ArtifactRefIR" } },
+        "git_repo_url": { "type": ["string", "null"] },
+        "git_commit_sha": { "type": ["string", "null"] },
+        "git_dirty": { "type": "boolean" },
+        "git_patch_artifact_id": { "type": ["string", "null"] },
+        "resolved_ir_artifact_id": { "type": ["string", "null"] },
+        "input_artifact_ids": { "type": "array", "items": { "type": "string" } },
+        "output_artifact_ids": { "type": "array", "items": { "type": "string" } },
+        "parent_run_ids": { "type": "array", "items": { "$ref": "#/$defs/RunId" } },
+        "decision_driver": { "type": ["string", "null"] },
+        "decision_metadata": { "type": "object" },
+        "ro_crate_artifact_id": { "type": ["string", "null"] },
+        "ramble_version": { "type": "string" },
+        "created_at_utc": { "type": ["string", "null"], "format": "date-time" },
+        "extensions": { "$ref": "#/$defs/ExtensionsMap" }
+      },
+      "if": {
+        "properties": { "run_id": { "type": "string" } },
+        "required": ["run_id"]
+      },
+      "then": {
+        "required": ["attempt", "env_hash", "experiment_spec_hash"],
+        "properties": {
+          "attempt": { "$ref": "#/$defs/AttemptNumber" },
+          "env_hash": { "$ref": "#/$defs/Sha256Digest" },
+          "experiment_spec_hash": { "$ref": "#/$defs/Sha256Digest" }
+        }
+      }
+    },
+    "V1CompatMetadataIR": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "source_format": { "type": "string", "enum": ["v1_ramble_yaml", "v2_inline_yaml", "v2_sdk", "ir_json"] },
+        "experiment_fqn": { "type": ["string", "null"] },
+        "workspace_relative_dir": { "type": ["string", "null"] },
+        "custom_template_path": { "type": ["string", "null"] },
+        "v1_phase_hooks": { "type": "array", "items": { "type": "string" } },
+        "v1_archive_patterns": { "type": "array", "items": { "type": "string" } },
+        "v1_upload_config": { "type": "object" },
+        "benchpark_metadata": { "type": "object" }
+      }
+    },
+    "ExperimentIR": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["schema_version", "campaign_id", "run_id", "name", "workload", "system", "environment", "env_hash"],
+      "properties": {
+        "schema_version": { "$ref": "#/$defs/SemVer" },
+        "campaign_id": { "$ref": "#/$defs/CampaignId" },
+        "run_id": { "$ref": "#/$defs/RunId" },
+        "name": { "type": "string", "minLength": 1 },
+        "workload": { "$ref": "#/$defs/WorkloadIR" },
+        "system": { "$ref": "#/$defs/SystemProfileIR" },
+        "environment": { "$ref": "#/$defs/EnvironmentStackIR" },
+        "env_hash": { "$ref": "#/$defs/Sha256Digest" },
+        "resources": { "$ref": "#/$defs/ResourceRequestIR" },
+        "params": { "type": "object" },
+        "modifiers": { "type": "array", "items": { "$ref": "#/$defs/ModifierIR" } },
+        "assertions": { "type": "array", "items": { "$ref": "#/$defs/AssertionIR" } },
+        "retry_policy": { "$ref": "#/$defs/RetryPolicyIR" },
+        "execution_plan": { "oneOf": [{ "$ref": "#/$defs/ExecutionPlanIR" }, { "type": "null" }] },
+        "parent_run_id": { "oneOf": [{ "$ref": "#/$defs/RunId" }, { "type": "null" }] },
+        "stage_name": { "type": ["string", "null"] },
+        "repeat_index": { "type": "integer", "minimum": 0 },
+        "experiment_spec_hash": { "oneOf": [{ "$ref": "#/$defs/Sha256Digest" }, { "type": "null" }] },
+        "tags": { "type": "object", "additionalProperties": { "type": "string" } },
+        "v1_compat": { "oneOf": [{ "$ref": "#/$defs/V1CompatMetadataIR" }, { "type": "null" }] },
+        "extensions": { "$ref": "#/$defs/ExtensionsMap" }
+      }
+    },
+    "DependencyEdgeIR": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["upstream_run_id", "downstream_run_id"],
+      "properties": {
+        "upstream_run_id": { "$ref": "#/$defs/RunId" },
+        "downstream_run_id": { "$ref": "#/$defs/RunId" },
+        "condition": { "type": "string", "enum": ["on_success", "on_complete", "on_fail"] },
+        "artifact_bindings": { "type": "object", "additionalProperties": { "type": "string" } },
+        "variable_bindings": { "type": "object", "additionalProperties": { "type": "string" } },
+        "v1_chain_order": { "type": ["string", "null"], "enum": ["after_parent", "before_parent", "after_root", "before_root", null] }
+      }
+    },
+    "PolicySpecIR": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["driver", "max_concurrency"],
+      "properties": {
+        "driver": { "type": "string", "minLength": 1 },
+        "entry_point": { "type": ["string", "null"] },
+        "max_trials": { "type": ["integer", "null"], "minimum": 1 },
+        "max_concurrency": { "type": "integer", "minimum": 1 },
+        "objective_metric": { "type": ["string", "null"] },
+        "objective_direction": { "type": ["string", "null"], "enum": ["minimize", "maximize", null] },
+        "search_space": { "type": "object" },
+        "early_stopping": { "type": "object" },
+        "params": { "type": "object" }
+      }
+    },
+    "CampaignIR": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["schema_version", "campaign_id", "name", "mode", "state_store_uri", "materialize"],
+      "properties": {
+        "schema_version": { "$ref": "#/$defs/SemVer" },
+        "campaign_id": { "$ref": "#/$defs/CampaignId" },
+        "name": { "type": "string", "minLength": 1 },
+        "mode": { "type": "string", "enum": ["matrix", "dag", "policy"] },
+        "state_store_uri": { "type": "string", "minLength": 1 },
+        "materialize": { "type": "string", "enum": ["eager", "lazy", "ephemeral"] },
+        "systems": { "type": "object", "additionalProperties": { "$ref": "#/$defs/SystemProfileIR" } },
+        "shared_environments": { "type": "object", "additionalProperties": { "$ref": "#/$defs/EnvironmentStackIR" } },
+        "shared_inputs": { "type": "array", "items": { "$ref": "#/$defs/ArtifactRefIR" } },
+        "experiments": { "type": "array", "items": { "$ref": "#/$defs/ExperimentIR" } },
+        "dependency_edges": { "type": "array", "items": { "$ref": "#/$defs/DependencyEdgeIR" } },
+        "policy": { "oneOf": [{ "$ref": "#/$defs/PolicySpecIR" }, { "type": "null" }] },
+        "campaign_assertions": { "type": "array", "items": { "$ref": "#/$defs/AssertionIR" } },
+        "default_retry_policy": { "$ref": "#/$defs/RetryPolicyIR" },
+        "global_modifiers": { "type": "array", "items": { "$ref": "#/$defs/ModifierIR" } },
+        "provenance": { "oneOf": [{ "$ref": "#/$defs/ProvenanceBundleIR" }, { "type": "null" }] },
+        "ir_hash": { "oneOf": [{ "$ref": "#/$defs/Sha256Digest" }, { "type": "null" }] },
+        "created_at_utc": { "type": ["string", "null"], "format": "date-time" },
+        "tags": { "type": "object", "additionalProperties": { "type": "string" } },
+        "v1_compat": { "oneOf": [{ "$ref": "#/$defs/V1CompatMetadataIR" }, { "type": "null" }] },
+        "extensions": { "$ref": "#/$defs/ExtensionsMap" }
+      }
+    }
+  }
+}

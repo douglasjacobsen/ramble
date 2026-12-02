@@ -61,12 +61,17 @@ subcommands = [
     "activate",
     "archive",
     "bootstrap",
+    "clean",
     "deactivate",
     "create",
     "concretize",
     "config",
     "setup",
     "analyze",
+    "export",
+    "inspect",
+    "query",
+    "watch",
     "push-to-cache",
     "info",
     "edit",
@@ -317,6 +322,15 @@ def workspace_create_setup_parser(subparser):
         default=False,
         help="omit boilerplate comments in generated ramble.yaml",
     )
+    subparser.add_argument(
+        "--materialize",
+        choices=["auto", "eager", "lazy", "ephemeral"],
+        default=None,
+        help=(
+            "persist default Ramble 2.0 materialization mode in workspace config "
+            "(auto, eager, lazy, ephemeral)"
+        ),
+    )
 
 
 def workspace_create(args):
@@ -330,6 +344,7 @@ def workspace_create(args):
         activate=args.activate,
         parent_dir=args.parent_dir,
         no_comments=args.no_comments,
+        materialize=getattr(args, "materialize", None),
     )
 
 
@@ -343,6 +358,7 @@ def _workspace_create(
     activate=False,
     parent_dir=None,
     no_comments=False,
+    materialize=None,
 ):
     """Create a new workspace
 
@@ -415,6 +431,20 @@ def _workspace_create(
             template_name = os.path.splitext(file_name)[0]
             workspace.read_template(template_name, f.read())
             workspace.write_templates()
+
+    if materialize is not None:
+        with workspace:
+            ramble.config.add(
+                f"config:materialize:{materialize}",
+                scope=workspace.ws_file_config_scope_name(),
+            )
+        workspace._re_read()
+        if (
+            materialize in ("lazy", "ephemeral")
+            and os.path.isdir(workspace.experiment_dir)
+            and not os.listdir(workspace.experiment_dir)
+        ):
+            os.rmdir(workspace.experiment_dir)
 
     if activate:
         sys.stdout.write(activate_cmd)
@@ -514,6 +544,15 @@ def workspace_concretize(args):
 
 def workspace_bootstrap_setup_parser(subparser):
     """Bootstrap external utilities for a workspace"""
+    subparser.add_argument(
+        "--materialize",
+        choices=["auto", "eager", "lazy", "ephemeral"],
+        default=None,
+        help=(
+            "override Ramble 2.0 materialization mode for bootstrap inventory storage "
+            "(auto, eager, lazy, ephemeral)"
+        ),
+    )
     arguments.add_common_arguments(
         subparser,
         [
@@ -532,8 +571,20 @@ def workspace_bootstrap(args):
 
     pipeline_cls = ramble.pipeline.pipeline_class(current_pipeline)
     pipeline = pipeline_cls(ws, filters)
-    with ws.write_transaction():
-        workspace_run_pipeline(args, pipeline)
+    materialize = getattr(args, "materialize", None)
+    prev_materialize = getattr(ws, "_ramble_materialize_mode", None)
+    if materialize is not None:
+        ws._ramble_materialize_mode = materialize
+    try:
+        with ws.write_transaction():
+            workspace_run_pipeline(args, pipeline)
+    finally:
+        if materialize is not None:
+            if prev_materialize is None:
+                if hasattr(ws, "_ramble_materialize_mode"):
+                    del ws._ramble_materialize_mode
+            else:
+                ws._ramble_materialize_mode = prev_materialize
 
 
 def workspace_run_pipeline(args, pipeline):
@@ -578,6 +629,26 @@ def workspace_setup_setup_parser(subparser):
         + "for installation, and files that would be downloaded.",
     )
 
+    subparser.add_argument(
+        "--materialize",
+        choices=["auto", "eager", "lazy", "ephemeral"],
+        default=None,
+        help="Ramble 2.0 dual materialization mode (auto, eager, lazy, ephemeral)",
+    )
+    subparser.add_argument(
+        "--ir-dump",
+        dest="ir_dump",
+        default=None,
+        help="write compiled canonical CampaignIR JSON to PATH (or '-' for stdout)",
+    )
+    subparser.add_argument(
+        "--clean-staging",
+        dest="clean_staging",
+        action="store_true",
+        default=False,
+        help="physically prune superseded un-executed STAGING campaigns from .ramble/",
+    )
+
     arguments.add_common_arguments(
         subparser,
         [
@@ -594,7 +665,212 @@ def workspace_setup_setup_parser(subparser):
     )
 
 
+def _workspace_setup_v2(args):
+    import dataclasses
+    from pathlib import Path
+
+    from ramble.artifacts import HybridArtifactRegistry
+    from ramble.artifacts.cas import normalize_sha256_hex
+    from ramble.ir import MaterializationMode, compute_ir_hash, dumps_ir
+    from ramble.ir.compat import compile_workspace
+    from ramble.lakehouse import (
+        LakehouseWriter,
+        materialize_frontier_eager,
+        materialize_frontier_lazy,
+        prune_superseded_staging,
+        resolve_materialization_mode,
+        retire_superseded_staging_campaigns,
+    )
+    from ramble.state import utc_now
+
+    ws = ramble.cmd.require_active_workspace("workspace setup", args.dry_run)
+    ws_root = Path(ws.root).expanduser().resolve()
+
+    campaign_ir = compile_workspace(ws_root)
+    cfg_materialize = ramble.config.get("config:materialize", default="eager")
+    if args.materialize is not None:
+        mode_setting = args.materialize
+    elif cfg_materialize in ("lazy", "ephemeral", "auto"):
+        mode_setting = cfg_materialize
+    else:
+        mode_setting = "auto"
+    effective_mode = resolve_materialization_mode(
+        mode_setting,
+        campaign_ir.mode,
+        len(campaign_ir.experiments),
+    )
+    if effective_mode != campaign_ir.materialize:
+        campaign_ir = dataclasses.replace(campaign_ir, materialize=effective_mode)
+        campaign_ir = dataclasses.replace(campaign_ir, ir_hash=compute_ir_hash(campaign_ir))
+
+    campaign_ir_json = None
+    if args.ir_dump:
+        campaign_ir_json = dumps_ir(campaign_ir)
+        if args.ir_dump == "-":
+            print(campaign_ir_json)
+        else:
+            out_path = Path(args.ir_dump).expanduser().resolve()
+            out_path.parent.mkdir(parents=True, exist_ok=True)
+            out_path.write_text(campaign_ir_json + "\n", encoding="utf-8")
+            print(f"Wrote CampaignIR to {out_path}")
+
+    total_exps = len(campaign_ir.experiments)
+    display_exps = campaign_ir.experiments[:10] if total_exps > 20 else campaign_ir.experiments
+
+    if args.dry_run:
+        print(
+            f"[dry-run] campaign_id={campaign_ir.campaign_id} name={campaign_ir.name} "
+            f"mode={campaign_ir.mode.value} materialize={effective_mode.value} "
+            f"experiments={total_exps}"
+        )
+        for exp in display_exps:
+            print(f"  - {exp.run_id} ({exp.name}) system={exp.system.name}")
+        if total_exps > len(display_exps):
+            print(f"  ... and {total_exps - len(display_exps)} more")
+        return 0
+
+    if campaign_ir_json is None:
+        campaign_ir_json = dumps_ir(campaign_ir)
+    ir_store_path = ws_root / ".ramble" / "ir" / "campaign.ir.json"
+    ir_store_path.parent.mkdir(parents=True, exist_ok=True)
+    ir_store_path.write_text(campaign_ir_json + "\n", encoding="utf-8")
+
+    ramble_dir = ws_root / ".ramble"
+    cas_root = ramble_dir / "cas"
+    lakehouse_root = ramble_dir / "lakehouse"
+    state_uri = str(ramble_dir / "state")
+
+    registry = HybridArtifactRegistry(cas_root=cas_root)
+    writer = LakehouseWriter(lakehouse_root)
+
+    eager_dirs = {}
+    ir_sha_by_run = {}
+    if effective_mode in (MaterializationMode.LAZY, MaterializationMode.EPHEMERAL):
+        ir_refs = materialize_frontier_lazy(
+            ws_root,
+            registry,
+            campaign_ir,
+            frontier_id="F0",
+            mode=effective_mode,
+        )
+        for rid, ref in ir_refs.items():
+            ir_sha_by_run[rid] = f"sha256:{normalize_sha256_hex(ref)}"
+    else:
+        eager_dirs = materialize_frontier_eager(ws_root, campaign_ir)
+        for exp in campaign_ir.experiments:
+            digest, _, _ = registry.cas.put(dumps_ir(exp).encode("utf-8"))
+            ir_sha_by_run[exp.run_id] = f"sha256:{digest}"
+
+    now = utc_now()
+    writer.append_rows(
+        "campaigns",
+        [
+            {
+                "campaign_id": campaign_ir.campaign_id,
+                "name": campaign_ir.name,
+                "mode": campaign_ir.mode.value,
+                "ir_json": campaign_ir_json,
+                "state_store_uri": state_uri,
+                "created_at": now,
+                "updated_at": now,
+                "status": "STAGING",
+            }
+        ],
+    )
+    run_rows = []
+    for exp in campaign_ir.experiments:
+        params_dict = exp.params.to_dict() if hasattr(exp.params, "to_dict") else dict(exp.params)
+        tags_map = (
+            {str(k): str(v) for k, v in exp.tags.items()} if getattr(exp, "tags", None) else {}
+        )
+        seen_tag_vals = set(tags_map.values())
+        for wl_tag in getattr(exp.workload, "tags", ()) or ():
+            tag_str = str(wl_tag)
+            if tag_str not in seen_tag_vals:
+                seen_tag_vals.add(tag_str)
+                tags_map[f"wl_tag_{len(tags_map)}"] = tag_str
+        run_rows.append(
+            {
+                "run_id": exp.run_id,
+                "campaign_id": campaign_ir.campaign_id,
+                "application": exp.workload.application,
+                "workload": exp.workload.name,
+                "experiment_name": exp.name,
+                "system": exp.system.name,
+                "env_hash": exp.env_hash,
+                "params": params_dict,
+                "status": "STAGING",
+                "attempts": 0,
+                "materialize_mode": effective_mode.value,
+                "ir_sha256": ir_sha_by_run[exp.run_id],
+                "tags": tags_map or None,
+                "updated_at": now,
+            }
+        )
+    if run_rows:
+        writer.append_rows("runs", run_rows)
+
+    retired_campaigns = retire_superseded_staging_campaigns(
+        lakehouse_root,
+        campaign_ir.campaign_id,
+    )
+    prune_summary = None
+    if getattr(args, "clean_staging", False):
+        frontiers_dir = ramble_dir / "frontiers"
+        prune_summary = prune_superseded_staging(
+            lakehouse_root,
+            cas_root=cas_root,
+            frontiers_dir=frontiers_dir if frontiers_dir.is_dir() else None,
+            active_campaign_id=campaign_ir.campaign_id,
+            workspace_root=ws_root,
+        )
+
+    print(
+        f"Staged workspace campaign {campaign_ir.campaign_id} ({campaign_ir.name}): "
+        f"materialize={effective_mode.value} experiments={total_exps}"
+    )
+    print(f"  ir        : {ir_store_path}")
+    print(f"  lakehouse : {lakehouse_root}")
+    print(f"  cas       : {cas_root}")
+    if effective_mode in (MaterializationMode.LAZY, MaterializationMode.EPHEMERAL):
+        print(f"  manifest  : {ramble_dir / 'frontiers' / 'dispatch_F0.json'}")
+    if retired_campaigns:
+        print(
+            f"  retired   : {len(retired_campaigns)} superseded STAGING campaign(s) "
+            f"({', '.join(retired_campaigns[:5])}"
+            f"{', ...' if len(retired_campaigns) > 5 else ''})"
+        )
+    if prune_summary is not None:
+        print(
+            f"  pruned    : campaigns={len(prune_summary.get('pruned_campaigns', []))} "
+            f"partitions={prune_summary.get('pruned_partitions', 0)} "
+            f"manifests={prune_summary.get('pruned_manifests', 0)} "
+            f"dirs={prune_summary.get('removed_dir_count', 0)}"
+        )
+    for exp in display_exps:
+        if exp.run_id in eager_dirs:
+            hint = f"dir={eager_dirs[exp.run_id]}"
+        else:
+            hint = (
+                f"inspect: ramble -D {ws_root} workspace inspect {exp.run_id} "
+                "--materialize --verify-hashes"
+            )
+        print(f"  - {exp.run_id} ({exp.name}) [{hint}]")
+    if total_exps > len(display_exps):
+        print(f"  ... and {total_exps - len(display_exps)} more")
+    print(f"Next: run `ramble -D {ws_root} on` to execute.")
+
+
 def workspace_setup(args):
+    cfg_materialize = ramble.config.get("config:materialize", default="eager")
+    if (
+        getattr(args, "materialize", None) is not None
+        or getattr(args, "ir_dump", None)
+        or getattr(args, "clean_staging", False)
+        or cfg_materialize in ("lazy", "ephemeral")
+    ):
+        return _workspace_setup_v2(args)
+
     current_pipeline = ramble.pipeline.pipelines.setup
     ws = ramble.cmd.require_active_workspace("workspace setup", args.dry_run)
 
@@ -671,34 +947,70 @@ def workspace_analyze_setup_parser(subparser):
         ],
     )
 
-
-def workspace_analyze(args):
-    current_pipeline = ramble.pipeline.pipelines.analyze
-    ws = ramble.cmd.require_active_workspace("workspace analyze", args.dry_run)
-    ws.repeat_success_strict = ramble.config.get("config:repeat_success_strict")
-
-    filters = ramble.filters.Filters.from_args(args)
-
-    if args.fom_origin_types:
-        fom_origin_types = [item for sublist in args.fom_origin_types for item in sublist]
-    else:
-        fom_origin_types = None
-
-    pipeline_cls = ramble.pipeline.pipeline_class(current_pipeline)
-
-    logger.debug("Analyzing workspace")
-    pipeline = pipeline_cls(
-        ws,
-        filters,
-        output_formats=args.output_formats,
-        upload=args.upload,
-        print_results=args.print_results,
-        summary_only=args.summary_only,
-        fom_origin_types=fom_origin_types,
+    subparser.add_argument(
+        "--verify",
+        action="store_true",
+        default=False,
+        help="evaluate Ramble 2.0 run & campaign assertions and return CI exit code (0..4)",
+    )
+    subparser.add_argument(
+        "--verify-format",
+        dest="verify_format",
+        choices=["markdown", "junit", "sarif", "json"],
+        default="markdown",
+        help="CI verification report format when --verify is enabled (default: markdown)",
+    )
+    subparser.add_argument(
+        "--verify-output",
+        dest="verify_output",
+        default=None,
+        help="optional file path to write the --verify CI report",
+    )
+    subparser.add_argument(
+        "--strict",
+        action="store_true",
+        default=False,
+        help="treat WARN assertions as exit code 2 (STRICT_WARN) when --verify is enabled",
+    )
+    subparser.add_argument(
+        "--allow-incomplete",
+        dest="allow_incomplete",
+        action="store_true",
+        default=False,
+        help="allow --verify evaluation when non-terminal/STAGING runs remain in the campaign",
+    )
+    subparser.add_argument(
+        "--baseline-dir",
+        dest="baseline_dir",
+        default=None,
+        help="directory containing Git-backed baseline JSON files for --verify",
+    )
+    subparser.add_argument(
+        "--no-lakehouse",
+        dest="no_lakehouse",
+        action="store_true",
+        default=False,
+        help="disable Lakehouse ingestion/mirroring during workspace analyze",
+    )
+    subparser.add_argument(
+        "--no-duckdb",
+        dest="no_duckdb",
+        action="store_true",
+        default=False,
+        help="force SQLite fallback engine instead of DuckDB during Lakehouse analysis",
+    )
+    subparser.add_argument(
+        "--campaign-id",
+        dest="campaign_id",
+        default=None,
+        help="optional campaign_id override for Lakehouse analysis/verification",
     )
 
-    with ws.read_transaction():
-        workspace_run_pipeline(args, pipeline)
+
+def workspace_analyze(args):
+    from ramble.cmd.common.analyze_cmd import run_workspace_analyze
+
+    return run_workspace_analyze(args, workspace_run_pipeline)
 
 
 def workspace_push_to_cache(args):
@@ -866,6 +1178,19 @@ def workspace_info(args):
 
     ws = ramble.cmd.require_active_workspace("workspace info", args.dry_run)
 
+    from pathlib import Path
+
+    from ramble.cmd.common.info_cmd import (
+        detect_lazy_workspace_mode,
+        print_lazy_info_header,
+        try_run_lazy_workspace_info,
+    )
+
+    if try_run_lazy_workspace_info(ws, args):
+        return 0
+
+    lazy_mode = detect_lazy_workspace_mode(Path(ws.root).expanduser().resolve())
+
     filters = ramble.filters.Filters.from_args(args, phase_filters=[])
 
     # Enable verbose mode
@@ -884,6 +1209,8 @@ def workspace_info(args):
     color.cprint(f'{color.section_title("Workspace: ")}{ws.name}')
     color.cprint("")
     color.cprint(f'{color.section_title("Location: ")}{ws.path}')
+    if lazy_mode is not None:
+        print_lazy_info_header(ws, Path(ws.root).expanduser().resolve(), lazy_mode)
 
     # Print workspace templates that currently exist
     if args.templates:
@@ -2271,6 +2598,344 @@ def workspace_experiment_logs(args):
         workspace_run_pipeline(args, pipeline)
 
 
+def workspace_inspect_setup_parser(subparser):
+    """Inspect ExperimentIR, provenance, and materialize lazy run directories"""
+    from ramble.cmd.common.inspect_cmd import setup_inspect_parser
+
+    setup_inspect_parser(subparser)
+
+
+def workspace_inspect(args):
+    """Inspect ExperimentIR, provenance, and materialize lazy run directories"""
+    from ramble.cmd.common.inspect_cmd import run_inspect
+
+    return run_inspect(args)
+
+
+def workspace_export_setup_parser(subparser):
+    """Export a lossless reproducible YAML, IR JSON, or RO-Crate bundle for a run"""
+    from ramble.cmd.common.export_cmd import setup_export_parser
+
+    setup_export_parser(subparser)
+
+
+def workspace_export(args):
+    """Export a lossless reproducible YAML, IR JSON, or RO-Crate bundle for a run"""
+    from ramble.cmd.common.export_cmd import run_export
+
+    return run_export(args)
+
+
+def workspace_query_setup_parser(subparser):
+    """Run read-only SQL queries over a Ramble 2.0 Result Lakehouse"""
+    from ramble.cmd.common.query_cmd import setup_query_parser
+
+    setup_query_parser(subparser)
+
+
+def workspace_query(args):
+    """Run read-only SQL queries over a Ramble 2.0 Result Lakehouse"""
+    from ramble.cmd.common.query_cmd import run_query
+
+    return run_query(args)
+
+
+def workspace_watch_setup_parser(subparser):
+    """Display an SSH-friendly live status dashboard for a campaign"""
+    from ramble.cmd.common.watch_cmd import setup_watch_parser
+
+    setup_watch_parser(subparser)
+
+
+def workspace_watch(args):
+    """Display an SSH-friendly live status dashboard for a campaign"""
+    from ramble.cmd.common.watch_cmd import run_watch
+
+    return run_watch(args)
+
+
+def workspace_clean_setup_parser(subparser):
+    """Clean workspace-local staging metadata and materialized experiment directories"""
+    subparser.add_argument(
+        "--staging",
+        "--clean-staging",
+        dest="staging",
+        action="store_true",
+        default=False,
+        help=(
+            "prune superseded un-executed STAGING campaigns from .ramble/ and stale/orphaned "
+            "reconstructed experiment directories (default when no target flag is specified)"
+        ),
+    )
+    subparser.add_argument(
+        "--materialized",
+        "--inspected",
+        dest="materialized",
+        action="store_true",
+        default=False,
+        help=(
+            "remove all directories reconstructed via `ramble workspace inspect --materialize` "
+            "(with RECONSTRUCTED_MANIFEST.json) under experiments/ and .ramble/inspected/, "
+            "preserving eager/non-manifest directories"
+        ),
+    )
+    subparser.add_argument(
+        "--experiments",
+        dest="experiments",
+        action="store_true",
+        default=False,
+        help="remove all experiment directories under <workspace>/experiments/",
+    )
+    subparser.add_argument(
+        "-a",
+        "--all",
+        dest="clean_all",
+        action="store_true",
+        default=False,
+        help=(
+            "run --staging, --materialized, and --experiments together "
+            "(preserves configs/, .ramble/ir/, active & executed lakehouse campaigns, "
+            "inputs/, software/, and archive/)"
+        ),
+    )
+    subparser.add_argument(
+        "-l",
+        "--lakehouse",
+        default=None,
+        help=(
+            "path to Ramble 2.0 lakehouse or workspace directory "
+            "(default: active workspace .ramble/lakehouse)"
+        ),
+    )
+    subparser.add_argument(
+        "--dry-run",
+        dest="dry_run",
+        action="store_true",
+        default=False,
+        help="report campaigns and directories that would be removed without deleting",
+    )
+    subparser.add_argument(
+        "--no-duckdb",
+        dest="no_duckdb",
+        action="store_true",
+        default=False,
+        help="force SQLite fallback catalog instead of DuckDB",
+    )
+    subparser.add_argument(
+        "--json",
+        dest="as_json",
+        action="store_true",
+        default=False,
+        help="emit structured JSON output",
+    )
+
+
+def _resolve_workspace_root_for_clean(explicit_lakehouse, lh_root):
+    from pathlib import Path
+
+    if explicit_lakehouse:
+        raw = Path(explicit_lakehouse).expanduser().resolve()
+        if (raw / ".ramble").is_dir() or (raw / "configs" / "ramble.yaml").is_file():
+            return raw
+        if lh_root.name == "lakehouse" and lh_root.parent.name == ".ramble":
+            return lh_root.parent.parent
+        return None
+
+    ws = ramble.workspace.active_workspace()
+    if ws is not None:
+        return Path(ws.root).expanduser().resolve()
+
+    if lh_root.name == "lakehouse" and lh_root.parent.name == ".ramble":
+        return lh_root.parent.parent
+
+    cwd = Path(".").resolve()
+    if (cwd / "configs" / "ramble.yaml").is_file() or (cwd / ".ramble").is_dir():
+        return cwd
+    return None
+
+
+def workspace_clean(args):
+    """Clean workspace-local staging metadata and materialized experiment directories"""
+    import json
+
+    from ramble.cmd.common.run_resolver import (
+        resolve_active_campaign_id,
+        resolve_cas_root,
+        resolve_lakehouse_root,
+    )
+    from ramble.lakehouse import clean_materialized_dirs, prune_superseded_staging
+
+    clean_all = bool(getattr(args, "clean_all", False))
+    run_staging = clean_all or bool(getattr(args, "staging", False))
+    run_materialized = clean_all or bool(getattr(args, "materialized", False))
+    run_experiments = clean_all or bool(getattr(args, "experiments", False))
+    if not (run_staging or run_materialized or run_experiments):
+        # Default action of `ramble workspace clean` is staging + stale-dir cleanup.
+        run_staging = True
+
+    dry_run = bool(getattr(args, "dry_run", False))
+    as_json = bool(getattr(args, "as_json", False))
+    prefer_duckdb = not bool(getattr(args, "no_duckdb", False))
+    explicit_lakehouse = getattr(args, "lakehouse", None)
+
+    lh_root = resolve_lakehouse_root(explicit_lakehouse)
+    ws_root = _resolve_workspace_root_for_clean(explicit_lakehouse, lh_root)
+    lh_exists = lh_root.is_dir()
+    active_cid = resolve_active_campaign_id(lh_root) if lh_exists else None
+
+    modes = []
+    pruned_campaigns = []
+    pruned_partitions = 0
+    pruned_manifests = 0
+    pruned_sqlite_rows = 0
+    pruned_cas_blobs = 0
+    removed_dirs = []
+    seen_dirs = set()
+    pruned_empty_parents = 0
+
+    def _merge_removed_dirs(paths):
+        for entry in paths:
+            s = str(entry)
+            if s not in seen_dirs:
+                seen_dirs.add(s)
+                removed_dirs.append(s)
+
+    if run_staging:
+        modes.append("staging")
+        if lh_exists:
+            cas_root = resolve_cas_root(lh_root)
+            frontiers_dir = lh_root.parent / "frontiers"
+            summary = prune_superseded_staging(
+                lh_root,
+                cas_root=cas_root if cas_root.is_dir() else None,
+                frontiers_dir=frontiers_dir if frontiers_dir.is_dir() else None,
+                active_campaign_id=active_cid,
+                workspace_root=ws_root,
+                clean_stale_dirs=not run_materialized,
+                dry_run=dry_run,
+                prefer_duckdb=prefer_duckdb,
+            )
+            pruned_campaigns = list(summary.get("pruned_campaigns", []))
+            pruned_partitions = int(summary.get("pruned_partitions", 0))
+            pruned_manifests = int(summary.get("pruned_manifests", 0))
+            pruned_sqlite_rows = int(summary.get("pruned_sqlite_rows", 0))
+            pruned_cas_blobs = int(summary.get("pruned_cas_blobs", 0))
+            _merge_removed_dirs(summary.get("removed_dirs", []))
+            pruned_empty_parents += int(summary.get("pruned_empty_parents", 0))
+        elif ws_root is not None and not run_materialized:
+            stale_res = clean_materialized_dirs(
+                ws_root,
+                lakehouse_root=lh_root,
+                active_campaign_id=active_cid,
+                mode="stale",
+                dry_run=dry_run,
+                prefer_duckdb=prefer_duckdb,
+            )
+            _merge_removed_dirs(stale_res.get("removed_dirs", []))
+            pruned_empty_parents += int(stale_res.get("pruned_empty_parents", 0))
+
+    if run_materialized:
+        modes.append("materialized")
+        if ws_root is not None:
+            mat_res = clean_materialized_dirs(
+                ws_root,
+                lakehouse_root=lh_root,
+                active_campaign_id=active_cid,
+                mode="materialized",
+                dry_run=dry_run,
+                prefer_duckdb=prefer_duckdb,
+            )
+            _merge_removed_dirs(mat_res.get("removed_dirs", []))
+            pruned_empty_parents += int(mat_res.get("pruned_empty_parents", 0))
+
+    if run_experiments:
+        modes.append("experiments")
+        if ws_root is not None:
+            exp_res = clean_materialized_dirs(
+                ws_root,
+                lakehouse_root=lh_root,
+                active_campaign_id=active_cid,
+                mode="experiments",
+                dry_run=dry_run,
+                prefer_duckdb=prefer_duckdb,
+            )
+            _merge_removed_dirs(exp_res.get("removed_dirs", []))
+            pruned_empty_parents += int(exp_res.get("pruned_empty_parents", 0))
+
+    if as_json:
+        payload = {
+            "lakehouse": str(lh_root),
+            "workspace_root": str(ws_root) if ws_root is not None else None,
+            "active_campaign_id": active_cid,
+            "dry_run": dry_run,
+            "modes": modes,
+            "pruned_campaigns": pruned_campaigns,
+            "pruned_campaign_count": len(pruned_campaigns),
+            "pruned_partitions": pruned_partitions,
+            "pruned_manifests": pruned_manifests,
+            "pruned_sqlite_rows": pruned_sqlite_rows,
+            "pruned_cas_blobs": pruned_cas_blobs,
+            "removed_dirs": removed_dirs,
+            "removed_dir_count": len(removed_dirs),
+            "pruned_empty_parents": pruned_empty_parents,
+        }
+        print(json.dumps(payload, indent=2, sort_keys=True))
+        return 0
+
+    if run_staging:
+        if lh_exists:
+            prefix = "[dry-run] Would prune" if dry_run else "Pruned"
+            print(
+                f"{prefix} {len(pruned_campaigns)} superseded STAGING campaign(s) "
+                f"(partitions={pruned_partitions}, manifests={pruned_manifests})"
+            )
+            for cid in pruned_campaigns:
+                print(f"  - {cid}")
+        else:
+            print(f"No Ramble 2.0 lakehouse found at {lh_root}; nothing to prune.")
+
+    dir_prefix = "[dry-run] Would remove" if dry_run else "Removed"
+    dir_label = "stale reconstructed" if modes == ["staging"] else "experiment/materialized"
+    if removed_dirs or run_materialized or run_experiments or pruned_empty_parents or lh_exists:
+        print(
+            f"{dir_prefix} {len(removed_dirs)} {dir_label} directory(ies) "
+            f"(pruned_empty_parents={pruned_empty_parents})"
+        )
+        for d in removed_dirs:
+            print(f"  - {d}")
+
+    if (
+        run_staging
+        and not run_materialized
+        and not run_experiments
+        and ws_root is not None
+        and not removed_dirs
+    ):
+        remaining_mat = clean_materialized_dirs(
+            ws_root,
+            lakehouse_root=lh_root,
+            active_campaign_id=active_cid,
+            mode="materialized",
+            dry_run=True,
+            prefer_duckdb=prefer_duckdb,
+        )
+        remaining_mat_count = int(remaining_mat.get("removed_count", 0))
+        if remaining_mat_count > 0:
+            print(
+                f"Tip: {remaining_mat_count} active/kept reconstructed directory(ies) remain "
+                "under experiments/ or .ramble/inspected/. Pass --materialized to remove "
+                "them, or --experiments to clear all of experiments/."
+            )
+        else:
+            exp_root = ws_root / "experiments"
+            if exp_root.is_dir() and not exp_root.is_symlink() and any(exp_root.iterdir()):
+                print(
+                    "Tip: experiments/ contains eager/non-manifest directory(ies). "
+                    "Pass --experiments to remove all of experiments/."
+                )
+    return 0
+
+
 #: Dictionary mapping subcommand names and aliases to functions
 subcommand_functions: Dict[str, Callable] = {}
 
@@ -2294,9 +2959,9 @@ def workspace(parser, args, unknown_args):
         arguments.validate_unknown_args(action, unknown_args)
 
     if arguments.allows_unknown_args(action):
-        action(args, unknown_args)
+        return action(args, unknown_args)
     else:
-        action(args)
+        return action(args)
 
 
 manage_subcommand_functions: Dict[str, Callable] = {}

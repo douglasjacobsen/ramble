@@ -100,6 +100,28 @@ class Pipeline:
         Populate the workspace inventory information with experiment hash data.
         """
         changed = False
+        if self._is_lazy_workspace_inventory():
+            from ramble.lakehouse.inventory_store import CatalogCASInventoryStore
+
+            store = CatalogCASInventoryStore(self.workspace.root)
+            prev_store = getattr(self.workspace, "_ramble_active_inventory_store", None)
+            self.workspace._ramble_active_inventory_store = store
+            try:
+                with store.batch():
+                    for _, app_inst, _ in self._experiment_set.all_experiments():
+                        exp_changed = app_inst.populate_inventory(
+                            self.workspace,
+                            force_compute=self.force_inventory,
+                        )
+                        changed = changed or exp_changed
+            finally:
+                if prev_store is None:
+                    if hasattr(self.workspace, "_ramble_active_inventory_store"):
+                        del self.workspace._ramble_active_inventory_store
+                else:
+                    self.workspace._ramble_active_inventory_store = prev_store
+            return changed
+
         for _, app_inst, _ in self._experiment_set.all_experiments():
             exp_changed = app_inst.populate_inventory(
                 self.workspace,
@@ -107,6 +129,22 @@ class Pipeline:
             )
             changed = changed or exp_changed
         return changed
+
+    _COMPACT_LAZY_INVENTORY_THRESHOLD = 1000
+
+    def _is_lazy_workspace_inventory(self) -> bool:
+        explicit_mode = getattr(self.workspace, "_ramble_materialize_mode", None)
+        if explicit_mode is not None:
+            return explicit_mode in ("lazy", "ephemeral")
+        cfg_mode = ramble.config.get("config:materialize", default="eager")
+        if cfg_mode in ("lazy", "ephemeral"):
+            return True
+        ws_root = getattr(self.workspace, "root", None)
+        if not ws_root or not os.path.isdir(os.path.join(ws_root, ".ramble")):
+            return False
+        from ramble.lakehouse.inventory_store import is_lazy_inventory_workspace
+
+        return is_lazy_inventory_workspace(ws_root)
 
     def _construct_workspace_hash(self):
         """Construct workspace inventory
@@ -123,10 +161,19 @@ class Pipeline:
             with open(workspace_inventory, encoding="utf-8") as f:
                 self.workspace.hash_inventory = json_util.load(f)
 
-            self.workspace.workspace_hash = ramble.util.hashing.hash_json(
-                self.workspace.hash_inventory
+            exps = self.workspace.hash_inventory.get("experiments", [])
+            is_compact = bool(exps) and all(
+                isinstance(e, dict) and "contents" not in e and "cas_digest" in e for e in exps
             )
+            if is_compact:
+                with open(workspace_hash_file, encoding="utf-8") as f:
+                    self.workspace.workspace_hash = f.read().strip()
+            else:
+                self.workspace.workspace_hash = ramble.util.hashing.hash_json(
+                    self.workspace.hash_inventory
+                )
         else:
+            compact_entries = []
             for exp, app_inst, _ in sorted(self._experiment_set.all_experiments()):
                 if not (app_inst.is_template or app_inst.repeats.is_repeat_base):
                     self.workspace.hash_inventory["experiments"].append(
@@ -136,16 +183,33 @@ class Pipeline:
                             "contents": app_inst.hash_inventory,
                         }
                     )
+                    compact_entries.append(
+                        {
+                            "name": exp,
+                            "digest": app_inst.experiment_hash,
+                            "cas_digest": getattr(app_inst, "_inventory_cas_digest", None),
+                        }
+                    )
 
             self.workspace.workspace_hash = ramble.util.hashing.hash_json(
                 self.workspace.hash_inventory
             )
+
+            inventory_to_write = self.workspace.hash_inventory
+            if (
+                len(compact_entries) > self._COMPACT_LAZY_INVENTORY_THRESHOLD
+                and self._is_lazy_workspace_inventory()
+                and all(e.get("cas_digest") for e in compact_entries)
+            ):
+                inventory_to_write = dict(self.workspace.hash_inventory)
+                inventory_to_write["experiments"] = compact_entries
+
             with open(
                 os.path.join(self.workspace.root, self.workspace.inventory_file_name),
                 "w+",
                 encoding="utf-8",
             ) as f:
-                json_util.dump(self.workspace.hash_inventory, f)
+                json_util.dump(inventory_to_write, f)
 
             with open(
                 os.path.join(self.workspace.root, self.workspace.hash_file_name),
@@ -470,8 +534,71 @@ class ArchivePipeline(Pipeline):
                 fs.mkdirp(dest_dir)
                 shutil.copy(file, dest_dir)
 
+        self._archive_ramble_v2_store(archive_path)
+
         archive_path_latest = os.path.join(self.workspace.archive_dir, "archive.latest")
         create_symlink(archive_path, archive_path_latest)
+
+    def _archive_ramble_v2_store(self, archive_path: str) -> None:
+        """Archive Ramble 2.0 `.ramble/` IR, Lakehouse, state, inventory, and CAS stores.
+
+        Excludes transient lock/lease/temp files, never follows symlinks or copies external
+        `storage_mode="reference"` targets, and respects `self.include_secrets`.
+        """
+        src_ramble_dir = os.path.join(self.workspace.root, ".ramble")
+        if not os.path.isdir(src_ramble_dir) or os.path.islink(src_ramble_dir):
+            return
+
+        dest_ramble_dir = os.path.join(archive_path, ".ramble")
+
+        def _is_secret_name(name: str) -> bool:
+            if name == ramble.workspace.LICENSE_INC_NAME:
+                return True
+            lower = name.lower()
+            return lower.endswith((".secret", ".secrets", ".key")) or lower.startswith(
+                ("secret.", "secrets.")
+            )
+
+        def _is_transient_name(name: str) -> bool:
+            return name == ".lock" or name.endswith((".lock", ".tmp", ".lck"))
+
+        def _copy_store_tree(sub_name: str) -> None:
+            src_sub = os.path.join(src_ramble_dir, sub_name)
+            if not os.path.isdir(src_sub) or os.path.islink(src_sub):
+                return
+            dest_sub = os.path.join(dest_ramble_dir, sub_name)
+            fs.mkdirp(dest_sub)
+            for root, dirs, files in os.walk(src_sub, followlinks=False):
+                pruned = []
+                for d in dirs:
+                    d_path = os.path.join(root, d)
+                    if os.path.islink(d_path) or d == "leases":
+                        continue
+                    if not self.include_secrets and d.lower() == "secrets":
+                        continue
+                    pruned.append(d)
+                dirs[:] = pruned
+
+                rel_dir = os.path.relpath(root, src_sub)
+                target_dir = dest_sub if rel_dir == "." else os.path.join(dest_sub, rel_dir)
+                fs.mkdirp(target_dir)
+                for fname in files:
+                    src_file = os.path.join(root, fname)
+                    if os.path.islink(src_file) or not os.path.isfile(src_file):
+                        continue
+                    if _is_transient_name(fname):
+                        continue
+                    if not self.include_secrets and _is_secret_name(fname):
+                        continue
+                    shutil.copy2(src_file, os.path.join(target_dir, fname))
+
+        for subdir in ("ir", "frontiers", "lakehouse", "state", "cas"):
+            _copy_store_tree(subdir)
+
+        inv_index_src = os.path.join(src_ramble_dir, "inventory_index.json")
+        if os.path.isfile(inv_index_src) and not os.path.islink(inv_index_src):
+            fs.mkdirp(dest_ramble_dir)
+            shutil.copy2(inv_index_src, os.path.join(dest_ramble_dir, "inventory_index.json"))
 
     def _complete(self):
         super()._complete()
@@ -925,6 +1052,8 @@ def _copy_tree(src_dir, dest_dir):
         target_dir = os.path.join(dest_dir, rel_dir)
         for name in files:
             src = os.path.join(root, name)
+            if os.path.islink(src) and not os.path.exists(src):
+                continue
             dest = os.path.join(target_dir, name)
             fs.mkdirp(target_dir)
             shutil.copyfile(src, dest)
